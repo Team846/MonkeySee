@@ -32,6 +32,13 @@ class TimeSync:
         self._lock = threading.Lock()
         threading.Thread(target=self._run, name="TimeSync", daemon=True).start()
 
+    def set_host(self, host: str) -> None:
+        with self._lock:
+            if self._addr[0] != host:
+                self._addr = (host, self._addr[1])
+                self._samples.clear()
+                self._best = None
+
     def _run(self):
         while True:
             try:
