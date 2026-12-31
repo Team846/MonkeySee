@@ -22,7 +22,7 @@ flowchart LR
 |---|---|
 | `main.py` | Sets `cv2.setNumThreads(1)`, loads `config.json`/`config_dev.json`, starts `VisionManager`, pins main thread to A55 (`0..3`), launches `DashboardServer` + `CameraIndexServer`. |
 | `camera/native_vision.c` | Fused C worker (`libnative_vision.so`): V4L2 `MMAP` (`BUFFERSIZE=2`) -> `wc_pkt_nodup_copy` MPP HW MJPG decode into 8-slot page-touched gray ring -> `dlopen` `libnapa_v061_a76_neon2_pgo.so` (`sh16`, full-image scan) -> 2D Newton-Raphson Brown-Conrady undistortion + ground-plane pose (`nv_solve_apriltags`), plus optional `async_vpu` VPU-overlap thread and `nv_bench_multi_cam`. |
-| `localization/native_pipeline.py` | Loads `/usr/local/lib/libnative_vision.so`, wraps `NvCamWorker` (`NativeVisionWorker`, 8-slot zero-copy NumPy ring views, GIL-releasing `wait_result`, V4L2 ctrl & lens/pose sync) and `solve_apriltags_native()`. |
+| `localization/native_pipeline.py` | Loads `/usr/local/lib/libnative_vision.so`, wraps `NvCamWorker` (`NativeVisionWorker`, 8-slot ring with frames copied out to NumPy, GIL-releasing `wait_result`, V4L2 ctrl & lens/pose sync) and `solve_apriltags_native()`. |
 | `camera/v4l2_mpp.c` | Standalone V4L2 + MPP C capture library (`libv4l2_mpp.so`) used by the Python fallback path. |
 | `camera/camerareader.py` | Camera resolution (`1280×800` / `800×600`), `/dev/v4l/by-id/*` path lookup, `V4L2MppCamera` + OpenCV/MPP fallback, module-level `_IS_LINUX` & direct `_v4l2_mpp` hot-path access, opt-in `want_jpeg`, and tag-white auto-gain controller. |
 | `localization/mpp_decode.py` | Loads `/usr/local/lib/libmpp_mjpeg.so` & `libv4l2_mpp.so`, manages pre-touched 4-slot `_RING_SLOTS` frame ring, and provides `MppMjpegDecoder` / `V4L2MppCamera` with `cv2.imdecode` fallback. |

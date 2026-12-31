@@ -14,6 +14,7 @@
 
 1. **USB 2.0 Root-Hub Isolation (`lsusb -t`):** Each `1280×800 @ 120 FPS` UVC MJPG camera reserves periodic `altsetting 6` bandwidth regardless of `uvcvideo quirks`. Connect `ATCam1`, `ATCam2`, and `ATCam4` to **separate `480M` host controllers** (e.g., on OPi5: `Bus 07`, `Bus 02`, `Bus 01`; on OPi5+: `Bus 05`, `Bus 03` white USB 2.0 port, `Bus 01`). Always resolve devices via `/dev/v4l/by-id/*` — never hardcoded `/dev/video*` numbers.
 2. **Governors & VPU Permissions:** `monkeysee-performance.service` locks CPU, `dmc`, and `fdab0000.npu` governors to `performance`. `/etc/udev/rules.d/99-rockchip-vpu.rules` grants `video` group `0660` access to `/dev/mpp_service`, `/dev/rga`, and `/dev/dma_heap/*`.
+3. **USB reset permission:** a camera that sends no frames for 3 s is reopened. If that doesn't help within 5 s it gets a USB reset (retried after 10, 20, then every 30 s). The reset works when the app runs as root. Otherwise add `SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", MODE="0660", GROUP="video"` to `/etc/udev/rules.d/99-camera-usb-reset.rules` and replug the cameras. If the log says the camera is not on the USB bus, check its power, cable and connector.
 
 ## Safe Deployment Procedure
 

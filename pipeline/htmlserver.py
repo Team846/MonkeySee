@@ -26,6 +26,8 @@ GAIN_SLIDER_MAX = 255
 
 STREAM_MAX_FPS = 15
 STREAM_MAX_WIDTH = 640
+TAG_LOST_S = 0.25
+ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 
 
 _PREPROCESS_SLIDER_SPECS = {
@@ -77,6 +79,24 @@ def _build_blank_jpeg(text: str, text_pos: tuple, quality: int = 60) -> bytes:
     return buffer.tobytes() if ok else b""
 
 
+def _no_video_jpeg(seconds: float) -> bytes:
+    image = np.full((400, 640, 3), (19, 19, 80), dtype=np.uint8)
+    for text, y, scale in (("NO VIDEO", 190, 1.8), (f"for {seconds:.0f} s", 250, 1.0)):
+        (width, _), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 2)
+        cv2.putText(image, text, ((640 - width) // 2, y), cv2.FONT_HERSHEY_SIMPLEX, scale, (193, 193, 247), 2, cv2.LINE_AA)
+    return cv2.imencode(".jpg", image)[1].tobytes()
+
+
+def _add_link_status_route(server: Flask, vision_manager: VisionManager) -> None:
+    @server.route("/api/link_status")
+    def api_link_status():
+        cameras = [
+            {**p.get_link_status(), "port": dashboard_port(cam_id)}
+            for cam_id, p in sorted(list(vision_manager.get_all_pipelines().items()))
+        ]
+        return jsonify({"cameras": cameras})
+
+
 def _stream_mjpeg_frames(vision_manager: VisionManager, camera_id: int, quality_fn, unavailable_text: str, text_pos: tuple):
     blank_frame_cache = None
     last_seq = None
@@ -91,6 +111,13 @@ def _stream_mjpeg_frames(vision_manager: VisionManager, camera_id: int, quality_
                 blank_frame_cache = _build_blank_jpeg(unavailable_text, text_pos, quality=60)
             last_seq = None
             yield mjpeg_part(blank_frame_cache)
+            time.sleep(0.5)
+            continue
+
+        down_s = pipeline.get_link_status()["down_s"]
+        if down_s:
+            last_seq = None
+            yield mjpeg_part(_no_video_jpeg(down_s))
             time.sleep(0.5)
             continue
 
@@ -129,7 +156,7 @@ class DashboardServer:
         self.vision_manager = vision_manager
         self.camera_id = camera_id
         self.server = Flask(__name__)
-        self.app = Dash(__name__, server=self.server, suppress_callback_exceptions=True)
+        self.app = Dash(__name__, server=self.server, suppress_callback_exceptions=True, update_title=None)
         self.app.index_string = self.index_string()
         
         self._calibrator = None
@@ -179,8 +206,9 @@ class DashboardServer:
                                 'gap': '5px',
                                 'margin-top': '5px',
                                 'padding': '0 0px',
-                                'max-height': '310px',
+                                'height': '208px',
                                 'overflow-y': 'auto',
+                                'scrollbar-gutter': 'stable',
                                 'overflow-x': 'hidden',
                                 'flex-shrink': '0',
                             }
@@ -237,7 +265,7 @@ class DashboardServer:
                             }),
                             html.Br(),
                             html.Div([
-                                html.Button("Reload", id={'type': 'reload', 'index': cam_id}, style={
+                                html.Button("Reload cameras", id={'type': 'reload', 'index': cam_id}, style={
                                     "margin": "10px 5px",
                                     "font-size": "14px",
                                     "color": "#161616",
@@ -250,14 +278,15 @@ class DashboardServer:
                                     "cursor": "pointer",
                                     "font-weight": "bold"
                                 }),
-                                html.Button("Reboot", id={'type': 'reboot', 'index': cam_id}, style={
+                                dcc.Store(id={'type': 'reboot-confirmed', 'index': cam_id}),
+                                html.Button("Reboot Pi", id={'type': 'reboot', 'index': cam_id}, **{"aria-live": "polite"}, style={
                                     "margin": "10px 5px",
                                     "font-size": "14px",
                                     "color": "#161616",
                                     "background-color": "rgba(255, 204, 74, 1)",
                                     "border": "none",
                                     "padding": "8px 16px",
-                                    "width": "145px",
+                                    "width": "190px",
                                     "height": "40px",
                                     "border-radius": "20px",
                                     "cursor": "pointer",
@@ -313,7 +342,7 @@ class DashboardServer:
                 "cursor": "pointer",
             }
             if is_current:
-                camera_buttons.append(html.Span(label, style=style))
+                camera_buttons.append(html.Span(label, style=style, **{"data-port": str(dashboard_port(cam_id))}))
             else:
                 camera_buttons.append(html.A(
                     label,
@@ -388,7 +417,7 @@ class DashboardServer:
                         "height": "50px"
                     }
                 ),
-            ]),
+            ], style={"position": "relative"}),
 
             self.create_camera_switcher(),
             
@@ -531,141 +560,73 @@ class DashboardServer:
             return f"Using {width}x{height} calibration"
         return f"No calibration at {width}x{height}: tags won't report distance until you calibrate on the Calibration tab"
 
+    def _slider(self, slider_type, cam_id, label, low, high, step, value, marks=None):
+        return [
+            html.Label(label, style={
+                "color": "#CCC9CA",
+                "font-size": "16px",
+                'padding': '0 20px 0 15px',
+            }),
+            dcc.Slider(
+                id={'type': slider_type, 'index': cam_id},
+                min=low,
+                max=high,
+                step=step,
+                value=value,
+                marks=marks or {low: str(low), high: str(high)},
+                tooltip={"placement": "bottom", "always_visible": True},
+                className="funky-slider"
+            ),
+            html.Br(),
+        ]
+
     def create_apriltag_sliders(self, cam_id):
-        from localization.detection import GET_THRESH_STEP, GET_THRESH_WIN
-        target_brightness = _preprocess_cfg("dfc-target").valueInt()
-        num_bins = _preprocess_cfg("aslc-bins").valueInt()
-        min_corr = _preprocess_cfg("aslc-min-corr").valueFloat()
-        div_gain = _preprocess_cfg("divergence-gain").valueFloat()
-        
+        napa = self.vision_manager.get_pipeline(cam_id).get_napa_settings()
         return html.Div([
-            html.H4("Settings", style={
+            html.H4("Detector settings (NAPA)" if napa else "Settings", style={
                 'textAlign': 'left',
                 'color': '#CCC9CA',
                 'font-size': '18px',
                 'font-weight': 'medium',
                 'padding': '15px 0px 0px 7px',
             }),
-            
-            html.Label("Dynamic Frame Correction Target", style={
-                "color": "#CCC9CA",
-                "font-size": "16px",
-                "margin-bottom": "10px",
-                'padding': '15px 20px 0 15px',
-            }),
-            dcc.Slider(
-                id={'type': 'dfc-target', 'index': cam_id},
-                min=50,
-                max=200,
-                step=1,
-                value=target_brightness,
-                marks={50: '50', 200: '200'},
-                tooltip={"placement": "bottom", "always_visible": True},
-                className="funky-slider"
-            ),
-            html.Br(),
-            
-            html.Label("ASLC Num Bins", style={
-                "color": "#CCC9CA",
-                "font-size": "16px",
-                'padding': '0 20px 0 15px',
-            }),
-            dcc.Slider(
-                id={'type': 'aslc-bins', 'index': cam_id},
-                min=100,
-                max=1600,
-                step=100,
-                value=num_bins,
-                marks={100: '100', 1600: '1600'},
-                tooltip={"placement": "bottom", "always_visible": True},
-                className="funky-slider"
-            ),
-            html.Br(),
-            
-            html.Label("Min ASLC Correction", style={
-                "color": "#CCC9CA",
-                "font-size": "16px",
-                'padding': '0 20px 0 15px',
-            }),
-            dcc.Slider(
-                id={'type': 'aslc-min-corr', 'index': cam_id},
-                min=0.02,
-                max=0.5,
-                step=0.01,
-                value=min_corr,
-                marks={0.02: '0.02', 0.5: '0.5'},
-                tooltip={"placement": "bottom", "always_visible": True},
-                className="funky-slider"
-            ),
-            html.Br(),
-            
-            html.Label("Divergence Gain", style={
-                "color": "#CCC9CA",
-                "font-size": "16px",
-                'padding': '0 20px 0 15px',
-            }),
-            dcc.Slider(
-                id={'type': 'divergence-gain', 'index': cam_id},
-                min=0.5,
-                max=4.0,
-                step=0.1,
-                value=div_gain,
-                marks={0.5: '0.5', 4.0: '4.0'},
-                tooltip={"placement": "bottom", "always_visible": True},
-                className="funky-slider"
-            ),
-            html.Br(),
-            
-            html.Label("Thresholding Steps", style={
-                "color": "#CCC9CA",
-                "font-size": "16px",
-                'padding': '0 20px 0 15px',
-            }),
-            dcc.Slider(
-                id={'type': 'thresh-step', 'index': cam_id},
-                min=11,
-                max=33,
-                step=2,
-                value=GET_THRESH_STEP(),
-                marks={11: '11', 33: '33'},
-                tooltip={"placement": "bottom", "always_visible": True},
-                className="funky-slider"
-            ),
-            html.Br(),
-            
-            html.Label("Maximum Threshold Window", style={
-                "color": "#CCC9CA",
-                "font-size": "16px",
-                'padding': '0 20px 0 15px',
-            }),
-            dcc.Slider(
-                id={'type': 'max-thresh', 'index': cam_id},
-                min=11,
-                max=33,
-                step=2,
-                value=GET_THRESH_WIN(),
-                marks={11: '11', 33: '33'},
-                tooltip={"placement": "bottom", "always_visible": True},
-                className="funky-slider"
-            ),
-            html.Br(),
-            
-            html.Label("Displayed Frame Quality", style={
-                "color": "#CCC9CA",
-                "font-size": "16px",
-                'padding': '0 20px 0 15px',
-            }),
-            dcc.Slider(
-                id={'type': 'framecomp', 'index': cam_id},
-                min=0.05,
-                max=1,
-                step=0.05,
-                value=DashboardServer.framecomp_slider.valueFloat(),
-                marks={0.05: '5%', 1: '100%'},
-                tooltip={"placement": "bottom", "always_visible": True},
-                className="funky-slider"
-            ),
+            *(self._napa_controls(cam_id, napa) if napa else self._aruco_controls(cam_id)),
+            *self._slider('framecomp', cam_id, "Displayed Frame Quality", 0.05, 1, 0.05,
+                          DashboardServer.framecomp_slider.valueFloat(), {0.05: '5%', 1: '100%'}),
         ])
+
+    def _aruco_controls(self, cam_id):
+        from localization.detection import GET_THRESH_STEP, GET_THRESH_WIN
+        return [
+            *self._slider('dfc-target', cam_id, "Dynamic Frame Correction Target", 50, 200, 1, _preprocess_cfg("dfc-target").valueInt()),
+            *self._slider('aslc-bins', cam_id, "ASLC Num Bins", 100, 1600, 100, _preprocess_cfg("aslc-bins").valueInt()),
+            *self._slider('aslc-min-corr', cam_id, "Min ASLC Correction", 0.02, 0.5, 0.01, _preprocess_cfg("aslc-min-corr").valueFloat()),
+            *self._slider('divergence-gain', cam_id, "Divergence Gain", 0.5, 4.0, 0.1, _preprocess_cfg("divergence-gain").valueFloat()),
+            *self._slider('thresh-step', cam_id, "Thresholding Steps", 11, 33, 2, GET_THRESH_STEP()),
+            *self._slider('max-thresh', cam_id, "Maximum Threshold Window", 11, 33, 2, GET_THRESH_WIN()),
+        ]
+
+    def _napa_controls(self, cam_id, napa):
+        min_tag_px = napa["min_tag_px"]
+        return [
+            *self._slider('napa-min-tag', cam_id, "Smallest tag (px)", min(16, min_tag_px), max(48, min_tag_px), 1, min_tag_px),
+            dcc.Checklist(
+                id={'type': 'napa-shadows', 'index': cam_id},
+                options=[{'label': ' Shadow recovery', 'value': 'on'}],
+                value=['on'] if napa["recover_shadows"] else [],
+                style={
+                    "color": "#CCC9CA",
+                    "font-size": "16px",
+                    'padding': '0 20px 15px 15px',
+                },
+            ),
+            html.Div(id={'type': 'napa-status', 'index': cam_id}, role="status", style={
+                'color': '#CCC9CA',
+                'font-size': '13px',
+                'min-height': '20px',
+                'padding': '0 20px 10px 15px',
+            }),
+        ]
 
     def create_calibration_tab(self, cam_id):
         return html.Div([
@@ -1055,46 +1016,34 @@ class DashboardServer:
             if not pipeline or not pipeline.is_enabled():
                 detection_items = [html.Div("Camera disabled", style={'color': '#888'})]
             else:
-                detections = pipeline.get_detections()
-                if not detections:
-                    detection_items = [html.Div("No detections", style={
-                        'color': '#CCC9CA',
-                        'font-size': '14px',
-                        'text-align': 'center',
-                        'border-radius': '10px',
-                        'border': '2px solid rgba(255, 255, 255, 0.5)',
-                        'padding': '10px',
-                        'margin': '0 0px 20px 20px',
-                    })]
+                is_tags = pipeline.get_pipeline_type() == "apriltag"
+                row_style = {
+                    'color': '#CCC9CA',
+                    'font-size': '14px',
+                    'border-radius': '10px',
+                    'border': '2px solid rgba(255, 255, 255, 0.5)',
+                    'padding': '10px',
+                    'margin': '0 0px 8px 20px',
+                }
+                message, rows = "No detections", []
+                if pipeline.get_link_status()["down"]:
+                    message = "No video, so no detections"
+                elif pipeline.focus_mode:
+                    message = "Focus mode is on, so no detections"
+                elif is_tags:
+                    rows = pipeline.get_recent_tags()
                 else:
-                    detection_items = []
-                    for i, det in enumerate(detections):
-                        if pipeline.get_pipeline_type() == "apriltag":
-                            detection_items.append(html.Div([
-                                html.Span(f"Detection #{i + 1}:", style={'color': '#CCC9CA', 'margin-right': '10px', 'font-weight': 'medium'}),
-                                html.Span(f"Tag {det.getTag()}", style={'color': '#CCC9CA', 'margin-right': '5px'}),
-                                html.Span(f"R {det.getR():.1f}in", style={'color': '#CCC9CA', 'margin-right': '5px'}),
-                                html.Span(f"θ {det.getTheta():.2f}deg", style={'color': '#CCC9CA'}),
-                            ], style={
-                                'border': '2px solid rgba(255, 255, 255, 0.5)',
-                                'border-radius': '10px',
-                                'padding': '10px',
-                                'font-size': '14px',
-                                'margin': '0 0px 20px 20px',
-                            }))
-                        else:
-                            detection_items.append(html.Div([
-                                html.Span(f"Detection #{i + 1}:", style={'color': '#CCC9CA', 'margin-right': '10px', 'font-weight': 'medium'}),
-                                html.Span(f"R {det.getR():.2f}in", style={'color': '#CCC9CA', 'margin-right': '5px'}),
-                                html.Span(f"θ {det.getTheta():.2f}deg", style={'color': '#CCC9CA', 'margin-right': '10px'}),
-                                html.Span(f"On: {det.isOnTop()}", style={'color': '#CCC9CA'}),
-                            ], style={
-                                'border': '2px solid rgba(255, 255, 255, 0.5)',
-                                'border-radius': '10px',
-                                'padding': '10px',
-                                'font-size': '14px',
-                                'margin': '0 0px 20px 20px',
-                            }))
+                    rows = [(det, 0.0) for det in pipeline.get_detections()]
+
+                detection_items = [] if rows else [html.Div(message, style={**row_style, 'text-align': 'center'})]
+                for i, (det, age) in enumerate(rows):
+                    style = {**row_style, 'display': 'grid', 'grid-template-columns': '56px 1fr 1fr 130px', 'gap': '8px'}
+                    name, note = (f"Tag {det.getTag()}", "Seen") if is_tags else (f"#{i + 1}", f"On: {det.isOnTop()}")
+                    if age > TAG_LOST_S:
+                        note = f"Last seen {age:.1f} s ago"
+                        style.update({'color': '#949494', 'border': '2px dashed rgba(255, 255, 255, 0.3)'})
+                    cells = (name, f"{det.getR():.1f} in", f"{det.getTheta():.1f}°", note)
+                    detection_items.append(html.Div([html.Span(cell) for cell in cells], style=style))
 
             return metrics_children, system_children, detection_items
     
@@ -1104,6 +1053,8 @@ class DashboardServer:
                                 lambda cid=cam_id: self.video_feed(cid))
         self.server.add_url_rule(f'/calibration_feed/{cam_id}', f'calibration_feed_{cam_id}',
                                 lambda cid=cam_id: self.calibration_feed(cid))
+
+        _add_link_status_route(self.server, self.vision_manager)
 
         @self.server.route('/api/calibration/health')
         def api_calibration_health():
@@ -1188,14 +1139,47 @@ class DashboardServer:
             return self._resolution_status(self.camera_id, width, height)
 
         @self.app.callback(
-            Output({'type': 'reboot', 'index': MATCH}, 'n_clicks'),
-            [Input({'type': 'reboot', 'index': MATCH}, 'n_clicks')],
+            Output({'type': 'napa-status', 'index': MATCH}, 'children'),
+            [Input({'type': 'napa-min-tag', 'index': MATCH}, 'value'),
+             Input({'type': 'napa-shadows', 'index': MATCH}, 'value')],
             prevent_initial_call=True
         )
-        def reboot_system(n_clicks):
-            if n_clicks:
-                os.system('sudo reboot')
-            return n_clicks
+        def update_napa(min_tag_px, shadows):
+            pipeline = self.vision_manager.get_pipeline(self.camera_id)
+            if not pipeline or min_tag_px is None:
+                return no_update
+            pipeline.set_napa_settings(int(min_tag_px), 'on' in (shadows or []))
+            return "Saved. The detector restarts to use it."
+
+        self.app.clientside_callback(
+            """
+            function (clicks, id) {
+                const {set_props, no_update} = window.dash_clientside;
+                const now = Date.now(), armed = window.rebootArmed || {}, age = now - armed.at;
+                if (!clicks) return no_update;
+                if (clicks > armed.clicks && age < 4000) return age > 500 ? now : no_update;
+                clearTimeout(armed.timer);
+                const timer = setTimeout(() => set_props(id, {children: "Reboot Pi", className: ""}), 4000);
+                window.rebootArmed = {at: now, clicks, timer};
+                set_props(id, {children: "Click again to reboot", className: "reboot-armed"});
+                return no_update;
+            }
+            """,
+            Output({'type': 'reboot-confirmed', 'index': MATCH}, 'data'),
+            Input({'type': 'reboot', 'index': MATCH}, 'n_clicks'),
+            State({'type': 'reboot', 'index': MATCH}, 'id'),
+            prevent_initial_call=True
+        )
+
+        @self.app.callback(
+            Output({'type': 'reboot', 'index': MATCH}, 'children'),
+            Input({'type': 'reboot-confirmed', 'index': MATCH}, 'data'),
+            prevent_initial_call=True
+        )
+        def reboot_system(confirmed):
+            if not confirmed:
+                return no_update
+            return "Rebooting..." if os.system('sudo reboot') == 0 else "Reboot failed"
 
         @self.app.callback(
             Output({'type': 'reload', 'index': MATCH}, 'n_clicks'),
@@ -1478,6 +1462,13 @@ class DashboardServer:
                 time.sleep(0.5)
                 continue
 
+            down_s = pipeline.get_link_status()["down_s"]
+            if down_s:
+                last_frame = None
+                yield mjpeg_part(_no_video_jpeg(down_s))
+                time.sleep(0.5)
+                continue
+
             frame = pipeline.cam.get_raw_frame()
             annotated_frame = None
             if frame is not None:
@@ -1535,6 +1526,10 @@ class DashboardServer:
                     font-size: 15px;
                     margin: 0;
                     padding: 0;
+                }
+                .reboot-armed {
+                    background-color: #E24B4A !important;
+                    color: #FFFFFF !important;
                 }
                 .funky-slider .rc-slider-track {
                     background-color: #CDA646;
@@ -1614,7 +1609,7 @@ class CameraIndexServer:
 
     def __init__(self, vision_manager: VisionManager):
         self.vision_manager = vision_manager
-        self.server = Flask("MonkeySeeCameraIndex")
+        self.server = Flask("MonkeySeeCameraIndex", static_folder=ASSETS_DIR, static_url_path="/assets")
         self.setup_routes()
         Thread(target=self.start_server, daemon=True).start()
 
@@ -1628,6 +1623,8 @@ class CameraIndexServer:
         self.server.run(host="0.0.0.0", port=DASHBOARD_BASE_PORT, debug=False, use_reloader=False)
 
     def setup_routes(self):
+        _add_link_status_route(self.server, self.vision_manager)
+
         @self.server.route("/")
         def index():
             return self._index_html()
@@ -1749,6 +1746,7 @@ class CameraIndexServer:
                   </div>
                   <p class="status" id="status-{cam_id}">Ready</p>
                   <p class="health-line" id="health-{cam_id}">Health: Checking...</p>
+                  <p class="meta" data-dropouts="{cam_id}"></p>
                 </article>
                 """
             )
@@ -1877,6 +1875,7 @@ class CameraIndexServer:
   <div class="grid">
     {cards_html}
   </div>
+  <script src="/assets/health_banner.js"></script>
   <script>
     (function() {{
       const host = window.location.hostname;

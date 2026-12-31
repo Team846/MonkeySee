@@ -26,6 +26,9 @@ except ImportError:
 
 _AprilTagDetection = localization.apriltag_solution.Detection
 _IS_LINUX = platform.system() == "Linux"
+VIDEO_DOWN_S = 2.0
+STARTUP_GRACE_S = 20.0
+TAG_HOLD_S = 1.0
 
 logger = Logger("VisionManager")
 
@@ -180,6 +183,13 @@ class CameraPipeline:
         self.processing_latency = 0.0
         self.capture_latency = 0.0
         self._last_processed_at = 0.0
+        self._created_at = self.start_time
+        self._last_video_at = 0.0
+        self._tag_seen: Dict[int, tuple] = {}
+        self._napa_changed = False
+        self._dropouts = 0
+        self._last_outage_s = 0.0
+        self._recovered_at: Optional[float] = None
         self.frame: cv2.typing.MatLike = None
         self._tags = None
         self._frame_seq = 0
@@ -363,6 +373,7 @@ class CameraPipeline:
         if not worker.start():
             worker.close()
             self._native_reopen_at = now_m + 0.5
+            self.cam.fail_count += 1
             return False
 
         with self.cam._lock:
@@ -435,6 +446,7 @@ class CameraPipeline:
         self._maybe_publish_health()
 
         now_m = time.monotonic()
+        self._note_video(now_m)
         with self.lock:
             if self._recording_pending and self._writer is None:
                 self._start_writer_locked(cam_frame, jpeg is not None)
@@ -448,6 +460,8 @@ class CameraPipeline:
             self._frame_seq += 1
             self._frame_resolution = frame_res
             self.detections = detections
+            if self.pipeline_type == "apriltag":
+                self._tag_seen.update((int(d.getTag()), (d, now_m)) for d in detections)
             self.processing_latency = processing_latency
             self.capture_latency = capture_latency
             self._last_processed_at = now_m
@@ -480,6 +494,9 @@ class CameraPipeline:
             return False
         if self._native_worker is not None and not getattr(self.cam, "_opened", True):
             self._close_native_worker()
+        if self.cam.recovery_due():
+            self._close_native_worker()
+            self.cam.recover()
         if self._native_worker is None and not self._open_native_worker():
             self._maybe_publish_health()
             time.sleep(0.1)
@@ -500,7 +517,7 @@ class CameraPipeline:
             return True
 
         frame, capture_ns, read_ns, _done_ns, corners, ids, poses, jpeg = item
-        self.cam.fail_count = 0
+        self.cam.note_frame_ok()
         self.cam._last_frame = frame
         self.cam._last_frame_at = time.monotonic()
 
@@ -508,6 +525,7 @@ class CameraPipeline:
         self.frame_num = (self.frame_num + 1) % 500
 
         if self.focus_mode:
+            self._note_video(time.monotonic())
             focus_score = cv2.Laplacian(frame, cv2.CV_64F).var()
             with self.lock:
                 self.focus_score = focus_score
@@ -541,6 +559,10 @@ class CameraPipeline:
         try:
             if not self.running:
                 return
+            if self._napa_changed:
+                self._napa_changed = False
+                self._close_native_worker()
+                self._apriltag_initialized = False
             if self._process_frame_native():
                 return
             if not self._apriltag_initialized:
@@ -563,6 +585,8 @@ class CameraPipeline:
             read_ns = monotonic_ns()
 
             if frame is None:
+                if self.cam.recovery_due():
+                    self.cam.recover()
                 self._maybe_publish_health()
                 time.sleep(0.1)
                 return
@@ -572,6 +596,7 @@ class CameraPipeline:
 
             if self.focus_mode:
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if len(frame.shape) == 3 else frame
+                self._note_video(time.monotonic())
                 focus_score = cv2.Laplacian(gray, cv2.CV_64F).var()
                 with self.lock:
                     self.focus_score = focus_score
@@ -728,7 +753,7 @@ class CameraPipeline:
 
         issues: List[Dict] = []
         cam_open = self.cam.is_open() if hasattr(self.cam, "is_open") else False
-        last_at = self._last_processed_at
+        last_at = self._last_video_at
         stale = last_at > 0.0 and (time.monotonic() - last_at) > 1.5
         fail_count = int(getattr(self.cam, "fail_count", 0))
         opened_attempted = bool(getattr(self.cam, "_opened", False))
@@ -878,6 +903,26 @@ class CameraPipeline:
         with self.lock:
             return list(self.detections)
 
+    def get_recent_tags(self) -> List[tuple]:
+        """Returns (detection, seconds since it was seen), in tag order."""
+        now_m = time.monotonic()
+        with self.lock:
+            seen = sorted(self._tag_seen.items())
+        return [(det, now_m - at) for _, (det, at) in seen if now_m - at <= TAG_HOLD_S]
+
+    def get_napa_settings(self) -> Optional[Dict]:
+        """Returns None when this camera doesn't use NAPA."""
+        if self.pipeline_type != "apriltag":
+            return None
+        cfg = localization.detection._resolve_napa_settings(self._apriltag_section)
+        return cfg if cfg["min_tag_px"] > 0 else None
+
+    def set_napa_settings(self, min_tag_px: int, recover_shadows: bool) -> None:
+        section = localization.detection.ConfigCategory(self._apriltag_section)
+        section.getIntConfig("napa_min_tag_px", 16).setInt(min_tag_px)
+        section.getIntConfig("napa_recover_shadows", 1).setInt(int(recover_shadows))
+        self._napa_changed = True
+
     def get_detection_summary(self) -> List[dict]:
         items = []
         for det in self.get_detections():
@@ -894,6 +939,40 @@ class CameraPipeline:
                     "on_top": bool(det.isOnTop()),
                 })
         return items
+
+    def _note_video(self, now_m: float) -> None:
+        worked = self._last_video_at > 0.0
+        outage = now_m - (self._last_video_at or self._created_at)
+        if outage > (VIDEO_DOWN_S if worked else STARTUP_GRACE_S):
+            self._dropouts += int(worked)
+            self._last_outage_s = outage
+            self._recovered_at = now_m
+        self._last_video_at = now_m
+
+    def get_link_status(self) -> Dict:
+        now_m = time.monotonic()
+        worked = self._last_video_at > 0.0
+        silent = now_m - (self._last_video_at or self._created_at)
+        failing = self.cam.fail_count > 0 or self.cam._failing_since is not None
+        down = self.enabled and silent > VIDEO_DOWN_S and (worked or failing or silent > STARTUP_GRACE_S)
+        on_usb, detail = self.cam.recovery_detail() if down else (True, "")
+        return {
+            "id": self.camera_id,
+            "name": self.camera_name,
+            "down": down,
+            "down_s": round(silent, 1) if down else 0.0,
+            "ever_worked": worked,
+            "on_usb": on_usb,
+            "detail": detail,
+            "dropouts": self._dropouts + int(down and worked),
+            "last_outage_s": round(self._last_outage_s, 1),
+            "recovered_s": None if self._recovered_at is None else round(now_m - self._recovered_at, 1),
+        }
+
+    def carry_outage(self, old: "CameraPipeline", was_down: bool) -> None:
+        self._dropouts = old._dropouts
+        if was_down:
+            self._last_video_at = old._last_video_at
 
     def _is_stale(self) -> bool:
         if not self.enabled:
@@ -934,6 +1013,9 @@ class CameraPipeline:
         return self.pipeline_type
 
     def set_enabled(self, enabled: bool):
+        if enabled and not self.enabled:
+            self._last_video_at = 0.0
+            self._created_at = time.monotonic()
         self.enabled = enabled
         if enabled:
             self._enabled_event.set()
@@ -1051,6 +1133,7 @@ class VisionManager:
     def reload_all_pipelines(self):
         try:
             logger.Log("Reloading all pipelines...")
+            old = {cam_id: (p, p.get_link_status()["down"]) for cam_id, p in list(self.pipelines.items())}
 
             for cam_pipeline in list(self.pipelines.values()):
                 try:
@@ -1102,7 +1185,10 @@ class VisionManager:
             self.pipelines = {}
             for camera_config in self.config["cameras"]:
                 try:
-                    self.pipelines[camera_config["id"]] = CameraPipeline(camera_config)
+                    new_pipeline = CameraPipeline(camera_config)
+                    if camera_config["id"] in old:
+                        new_pipeline.carry_outage(*old[camera_config["id"]])
+                    self.pipelines[camera_config["id"]] = new_pipeline
                 except Exception as e:
                     logger.Warn(f"Error creating pipeline for camera {camera_config.get('id', 'unknown')}: {e}")
 
@@ -1143,3 +1229,49 @@ if __name__ == "__main__":
         frames, fps = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)), cap.get(cv2.CAP_PROP_FPS)
         assert frames == 10 and abs(fps - 57.5) < 0.01, (raw, frames, fps)
     print("recorder ok")
+
+    from types import SimpleNamespace
+    clock = [1000.0]
+    time = SimpleNamespace(monotonic=lambda: clock[0])
+
+    def link_pipeline(fail_count=0):
+        p = CameraPipeline.__new__(CameraPipeline)
+        p.camera_id, p.camera_name, p.enabled, p._enabled_event = 4, "test", True, Event()
+        p.cam = SimpleNamespace(fail_count=fail_count, _failing_since=None, recovery_detail=lambda: (True, ""))
+        p._last_video_at, p._created_at = 0.0, clock[0]
+        p._dropouts, p._last_outage_s, p._recovered_at = 0, 0.0, None
+        return p
+
+    def check(p, wait, down, dropouts):
+        clock[0] += wait
+        link = p.get_link_status()
+        assert (link["down"], link["dropouts"]) == (down, dropouts), link
+        return link
+
+    p = link_pipeline()
+    check(p, 15, False, 0)
+    for _ in range(100):
+        p._note_video(clock[0])
+        check(p, 1.5, False, 0)
+    assert p._recovered_at is None
+    check(p, 8.5, True, 1)
+    after = link_pipeline()
+    after.carry_outage(p, True)
+    assert check(after, 5, True, 1)["down_s"] == 15
+    after._note_video(clock[0])
+    link = check(after, 0, False, 1)
+    assert link["last_outage_s"] == 15 and link["recovered_s"] == 0
+    healthy = link_pipeline()
+    healthy.carry_outage(after, False)
+    check(healthy, 5, False, 1)
+    after.set_enabled(False)
+    check(after, 60, False, 1)
+    after.set_enabled(True)
+    check(after, 5, False, 1)
+    assert not check(link_pipeline(fail_count=3), 3, True, 0)["ever_worked"]
+    print("camera link status ok")
+
+    tags = CameraPipeline.__new__(CameraPipeline)
+    tags.lock, tags._tag_seen = Lock(), {7: ("t7", clock[0]), 3: ("t3", clock[0] - 0.5), 5: ("t5", clock[0] - 1.5)}
+    assert tags.get_recent_tags() == [("t3", 0.5), ("t7", 0.0)]
+    print("recent tags ok")

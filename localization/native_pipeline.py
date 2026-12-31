@@ -215,7 +215,7 @@ def solve_apriltags_native(
 
 
 class NativeVisionWorker:
-    """Native C V4L2/MPP -> NAPA -> C Newton pose worker with 8-slot gray ring."""
+    """Native C V4L2/MPP -> NAPA -> C Newton pose worker with 8-slot gray ring. Frames are copied out, since close() frees the ring."""
 
     def __init__(
         self,
@@ -236,6 +236,7 @@ class NativeVisionWorker:
         self._worker = None
         self._started = False
         self._lock = threading.Lock()
+        self._wait_lock = threading.Lock()
         self._replay_refs = None
         self._ring_bufs: List[np.ndarray] = []
         self._ring_2d: List[np.ndarray] = []
@@ -401,6 +402,10 @@ class NativeVisionWorker:
 
     def wait_result(self, timeout_ms: int = 500, want_jpeg: bool = False):
         """Wait for next completed frame (releases GIL while waiting). Returns tuple or None."""
+        with self._wait_lock:
+            return self._wait_result(timeout_ms, want_jpeg)
+
+    def _wait_result(self, timeout_ms: int, want_jpeg: bool):
         if not self._worker or not self._lib:
             return None
         if want_jpeg != self._want_jpeg:
@@ -420,9 +425,9 @@ class NativeVisionWorker:
         w = int(res.width)
         h = int(res.height)
         if w == self.width and h == self.height:
-            gray = self._ring_2d[slot]
+            gray = self._ring_2d[slot].copy()
         else:
-            gray = self._ring_bufs[slot][: w * h].reshape(h, w)
+            gray = self._ring_bufs[slot][: w * h].reshape(h, w).copy()
 
         n_raw = int(res.n_raw_tags)
         if n_raw > 0:
@@ -456,18 +461,73 @@ class NativeVisionWorker:
             worker, lib = self._worker, self._lib
             self._worker = None
             self._started = False
-            self._ring_2d = []
-            self._ring_bufs = []
-            self._jpeg_buf = None
-            self._replay_refs = None
             if worker and lib:
-                try:
+                lib.nv_cam_stop(worker)
+            with self._wait_lock:
+                self._ring_2d = []
+                self._ring_bufs = []
+                self._jpeg_buf = None
+                if worker and lib:
                     lib.nv_cam_close(worker)
-                except Exception:
-                    pass
+                self._replay_refs = None
 
     def __del__(self):
         try:
             self.close()
         except Exception:
             pass
+
+
+if __name__ == "__main__":
+    import time
+
+    class _FakeLib:
+        def __init__(self):
+            self.ring = [np.full(64, 7, dtype=np.uint8) for _ in range(8)]
+            self.stopped = threading.Event()
+            self.in_wait = threading.Event()
+            self.freed_during_wait = False
+
+        def nv_cam_open(self, *_):
+            return 1
+
+        def nv_cam_get_info(self, _w, w, h, fps, bufs, slots):
+            w._obj.value, h._obj.value, fps._obj.value, bufs._obj.value, slots._obj.value = 8, 8, 120.0, 2, 8
+            return 0
+
+        def nv_cam_get_ring_slot_ptr(self, _w, slot, cap):
+            cap._obj.value = 64
+            return self.ring[slot].ctypes.data
+
+        def nv_cam_wait_result(self, _w, last_seq, _timeout, res, _jptr, _jcap):
+            if last_seq == 0:
+                res._obj.seq, res._obj.width, res._obj.height = 1, 8, 8
+                return 1
+            self.in_wait.set()
+            self.stopped.wait(2.0)
+            time.sleep(0.05)
+            self.in_wait.clear()
+            return -1
+
+        def nv_cam_stop(self, _w):
+            self.stopped.set()
+
+        def nv_cam_close(self, _w):
+            self.stopped.set()
+            self.freed_during_wait = self.in_wait.is_set()
+            for buf in self.ring:
+                buf[:] = 221
+
+    fake = _FakeLib()
+    load_native_vision_lib = lambda *_: fake
+    worker = NativeVisionWorker("/dev/fake", 8, 8)
+    frame = worker.wait_result()[0]
+    waiter = threading.Thread(target=worker.wait_result)
+    waiter.start()
+    assert fake.in_wait.wait(1.0)
+    worker.close()
+    waiter.join()
+    assert (frame == 7).all(), "frame points at freed ring memory"
+    assert not fake.freed_during_wait, "ring freed while wait_result was running"
+    assert worker.wait_result() is None
+    print("native worker lifetime ok")

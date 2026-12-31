@@ -35,6 +35,31 @@ AUTO_GAIN_WINDOW = (0.5, 1.7)
 AUTO_GAIN_RETUNE_STEPS = 30
 AUTO_GAIN_MAX_STEP = 1.25
 TAG_WHITE_CLIPPED = 250
+USBDEVFS_RESET = 0x5514
+
+def usb_device_node(video_path: str, sysfs: str = "/sys") -> Optional[str]:
+    video = os.path.basename(os.path.realpath(video_path))
+    path = os.path.realpath(f"{sysfs}/class/video4linux/{video}/device")
+    try:
+        with open(f"{path}/../busnum") as bus, open(f"{path}/../devnum") as dev:
+            return f"/dev/bus/usb/{int(bus.read()):03d}/{int(dev.read()):03d}"
+    except (OSError, ValueError):
+        return None
+
+def reset_usb_device(video_path: str) -> str:
+    node = usb_device_node(video_path)
+    if node is None:
+        return "It is not on the USB bus. Check its power, cable and connector."
+    import fcntl
+    try:
+        fd = os.open(node, os.O_WRONLY)
+        try:
+            fcntl.ioctl(fd, USBDEVFS_RESET, 0)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        return f"Its USB reset failed ({e.strerror}). Unplug it and plug it back in."
+    return "Reset its USB connection."
 
 def tag_white(frame: MatLike, corners) -> Optional[float]:
     whites = []
@@ -65,6 +90,9 @@ class CameraReader:
     REOPEN_SLEEP_S = 0.5
     STALE_FRAME_S = 0.5
     MAX_FRAME_AGE_NS = 1_000_000_000
+    REOPEN_AFTER_S = 3.0
+    USB_RESET_AFTER_S = 5.0
+    USB_RESET_MAX_S = 30.0
     # BUFFERSIZE=2 avoids V4L2 UVC ring starvation (~68 FPS cap) at 120 FPS.
     DEFAULT_BUFFERSIZE = 2
 
@@ -120,7 +148,7 @@ class CameraReader:
                 print("/dev/v4l/by-id not found")
 
         self.cap: Optional[cv2.VideoCapture] = None
-        self.fail_count = 0
+        self.note_frame_ok()
         self._opened = False
         self._is_open_flag = False
         self._reapply_exposure = False
@@ -450,6 +478,42 @@ class CameraReader:
             "status": self._exposure_status,
         }
 
+    def note_frame_ok(self) -> None:
+        self.fail_count = 0
+        self._failing_since: Optional[float] = None
+        self._recovery_wait = self.REOPEN_AFTER_S
+        self._recovery_note = ""
+
+    def recovery_due(self) -> bool:
+        if not _IS_LINUX or self.fail_count == 0:
+            return False
+        now = monotonic()
+        if self._failing_since is None:
+            self._failing_since = now
+        return now - self._failing_since >= self._recovery_wait
+
+    def recover(self) -> None:
+        self.release()
+        waited = self._recovery_wait
+        if not self._recovery_note:
+            self._recovery_wait = self.USB_RESET_AFTER_S
+            self._recovery_note = "Reopened it, a USB reset is next."
+        else:
+            self._recovery_wait = min(waited * 2, self.USB_RESET_MAX_S)
+            with self._lock:
+                self._recovery_note = reset_usb_device(self.camera_path)
+        logger.Warn(f"{self.camera_id}: no frames for {waited:.0f} s. {self._recovery_note}")
+        self._failing_since = monotonic()
+
+    def recovery_detail(self) -> Tuple[bool, str]:
+        """Returns (on USB, what is being done about the missing video)."""
+        if _IS_LINUX and usb_device_node(self.camera_path) is None:
+            return False, "The Pi can't see it on USB. Check its cable and power, or unplug it and plug it back in."
+        if self._failing_since is None:
+            return True, "Waiting for video. If it stays like this, unplug it and plug it back in."
+        wait = max(0.0, self._recovery_wait - (monotonic() - self._failing_since))
+        return True, f"{self._recovery_note or 'Reopening it.'} Next try in {wait:.0f} s."
+
     def is_open(self) -> bool:
         return bool(self._opened and getattr(self, "_is_open_flag", False))
 
@@ -486,6 +550,7 @@ class CameraReader:
                 self._is_open_flag = False
                 logger.Warn("Camera not open, reopening...")
                 self._open_camera_locked()
+                self.fail_count += 1
                 return None, monotonic_ns()
 
             v4l2_cam = self._v4l2_mpp
@@ -505,7 +570,7 @@ class CameraReader:
                 captured = self._capture_time_ns_locked() if (ret and frame is not None) else 0
 
             if ret and frame is not None:
-                self.fail_count = 0
+                self.note_frame_ok()
                 self._last_frame = frame
                 self._last_frame_at = monotonic()
                 if self._reapply_exposure:
@@ -536,7 +601,7 @@ class CameraReader:
             else:
                 frame = None
 
-        if frame is None:
+        if frame is None and not self._locked_by_native:
             frame, _ = self.get_frame()
         if frame is not None and frame.ndim == 2:
             frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
@@ -652,3 +717,40 @@ if __name__ == "__main__":
     run(cam, 2.0)
     assert not cam._gain_stuck and cam._exposure_status.endswith("locked on frame average"), cam._exposure_status
     print("auto gain ok")
+
+    import tempfile
+    with tempfile.TemporaryDirectory() as root:
+        usb = f"{root}/devices/usb5/5-1"
+        os.makedirs(f"{usb}/5-1:1.0")
+        os.makedirs(f"{root}/class/video4linux/video7")
+        os.symlink(f"{usb}/5-1:1.0", f"{root}/class/video4linux/video7/device")
+        for name, value in (("busnum", 5), ("devnum", 12)):
+            with open(f"{usb}/{name}", "w") as f:
+                f.write(f"{value}\n")
+        assert usb_device_node("/dev/video7", root) == "/dev/bus/usb/005/012"
+        assert usb_device_node("/dev/video8", root) is None
+
+    clock, resets, reopens, details = [100.0], [], [], []
+    real_node, usb_device_node = usb_device_node, lambda path: "/dev/bus/usb/005/012"
+    _IS_LINUX, monotonic = True, lambda: clock[0]
+    reset_usb_device = lambda path: resets.append(clock[0]) or "Reset its USB connection."
+    cam = fake_camera()
+    cam.camera_path, cam.release = "/dev/video7", lambda: reopens.append(clock[0])
+    cam.note_frame_ok()
+    for _ in range(600):
+        cam.fail_count += 1
+        if cam.recovery_due():
+            cam.recover()
+            details.append(cam.recovery_detail()[1])
+        clock[0] += 0.1
+    assert [round(t - 100) for t in reopens] == [3, 8, 18, 38], reopens
+    assert [round(t - 100) for t in resets] == [8, 18, 38], resets
+    assert details[:2] == ["Reopened it, a USB reset is next. Next try in 5 s.", "Reset its USB connection. Next try in 10 s."], details
+    usb_device_node = real_node
+    assert cam.recovery_detail()[0] is False
+    cam.note_frame_ok()
+    assert not cam.recovery_due() and cam._recovery_wait == cam.REOPEN_AFTER_S
+    cam._last_frame, cam._locked_by_native = None, True
+    cam.get_frame = lambda: (_ for _ in ()).throw(AssertionError("read a camera the native worker owns"))
+    assert cam.get_raw_frame() is None
+    print("camera recovery ok")

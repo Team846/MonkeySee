@@ -214,7 +214,7 @@ def _resolve_napa_settings(section: Optional[str], default_min_tag_px: int = 0, 
         "split_touching": _read_optional_config(section, ("napa_split_touching",), 0, int),
         "threads": threads,
         "recover_shadows": recover_shadows,
-        "shadow_min_tag_px": _sanitize_shadow_min_tag_px(raw_shadow_px, max(1, min_tag_px)),
+        "shadow_min_tag_px": _sanitize_shadow_min_tag_px(raw_shadow_px, max(1, min_tag_px)) if recover_shadows else 0,
         "apply_lens": bool(_read_optional_config(section, ("napa_apply_lens",), 1, int)),
         "fit_tag_edges": _read_optional_config(section, ("napa_fit_tag_edges", "fit_tag_edges"), True, _as_bool),
     }
